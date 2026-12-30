@@ -1,0 +1,16 @@
+# Return the next P3 frame received after this request. The /thermal/* stream keeps running.
+#
+# The returned frame is the one published on /thermal/* with the same header, so it can be matched
+# to the stream. Stamps are host reception times, not exposure times.
+
+# Longest wait for a fresh frame, in seconds. 0 uses the node's capture_timeout parameter.
+float64 timeout
+---
+# False on timeout or a disconnected camera; message says why and the images are empty.
+bool success
+string message
+
+sensor_msgs/Image raw              # 16UC1, 1/64 K
+sensor_msgs/Image temperature      # 32FC1, degrees Celsius
+sensor_msgs/Image ir               # mono8
+sensor_msgs/CameraInfo camera_info

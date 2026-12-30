@@ -20,7 +20,7 @@ Open-source Python SDK for the **Thermal Master P3 radiometric thermal camera**.
 - High/low gain and NUC control, explicit timeouts and framing diagnostics.
 - Lossless radiometric recording/replay, independent of display palettes.
 - Optional OpenCV viewer with cursor/ROI statistics, fixed/automatic scales and exports.
-- ROS 2 image topics, CameraInfo, diagnostics, NUC service and automatic reconnect.
+- ROS 2 image topics, CameraInfo, diagnostics, NUC and on-demand capture services, and automatic reconnect.
 
 | Python data | Shape `[y, x]` | Type / units |
 | --- | --- | --- |
@@ -116,6 +116,7 @@ ros2 topic list -t
 ros2 topic hz /thermal/ir
 ros2 run rqt_image_view rqt_image_view /thermal/ir
 ros2 service call /thermal/trigger_nuc std_srvs/srv/Trigger '{}'
+ros2 service call /thermal/capture thermalmaster_p3_msgs/srv/Capture '{timeout: 0.0}'
 ```
 
 <img src="docs/images/ros2-humble-topics.jpg" width="720" alt="Real P3 ROS 2 Humble topic output and measured IR delivery near 25 FPS, presented without machine identifiers">

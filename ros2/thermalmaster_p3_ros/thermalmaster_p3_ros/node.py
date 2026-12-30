@@ -1,14 +1,18 @@
+import copy
 import time
 import math
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.task import Future
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Header
 from std_srvs.srv import Trigger
+from thermalmaster_p3_msgs.srv import Capture
 
 from thermalmaster_p3 import Camera, P3Error, FrameTimeoutError
 from .messages import camera_info, image_message
@@ -18,10 +22,12 @@ class P3Node(Node):
     def __init__(self):
         super().__init__('p3')
         for name, default in [('serial', ''), ('path', ''), ('frame_id', 'p3_optical_frame'),
-                              ('gain', 'high'), ('timeout', .1), ('camera_info_file', '')]:
+                              ('gain', 'high'), ('timeout', .1), ('camera_info_file', ''),
+                              ('capture_timeout', 2.0)]:
             self.declare_parameter(name, default)
-        if self.value('gain') not in ('high', 'low') or not math.isfinite(self.value('timeout')) or self.value('timeout') <= 0:
-            raise ValueError('gain must be high/low and timeout must be positive')
+        if self.value('gain') not in ('high', 'low') or not all(
+                math.isfinite(self.value(name)) and self.value(name) > 0 for name in ('timeout', 'capture_timeout')):
+            raise ValueError('gain must be high/low and timeout/capture_timeout must be positive')
         self.calibration = camera_info(self.value('camera_info_file'))
         self.camera = None
         self.connected_at = time.monotonic()
@@ -36,6 +42,12 @@ class P3Node(Node):
         self.info_publisher = self.create_publisher(CameraInfo, 'thermal/camera_info', qos_profile_sensor_data)
         self.diagnostics = self.create_publisher(DiagnosticArray, 'diagnostics', 10)
         self.nuc_service = self.create_service(Trigger, 'thermal/trigger_nuc', self.nuc)
+        # (requested_at_ns, deadline, future) of captures waiting for a fresh frame.
+        self.pending_captures = []
+        # Own group: an awaiting callback holds its group until it returns, and the default group is
+        # mutually exclusive, so a capture waiting there would block the timer that delivers its frame.
+        self.capture_service = self.create_service(Capture, 'thermal/capture', self.capture_request,
+                                                   callback_group=ReentrantCallbackGroup())
         self.add_on_set_parameters_callback(self.parameters_changed)
         self.capture_timer = self.create_timer(.001, self.capture)
         self.diagnostic_timer = self.create_timer(1.0, self.publish_diagnostics)
@@ -49,8 +61,8 @@ class P3Node(Node):
                 return SetParametersResult(successful=False, reason='Restart node to change ' + parameter.name)
             if parameter.name == 'gain' and parameter.value not in ('high', 'low'):
                 return SetParametersResult(successful=False, reason='gain must be high/low')
-            if parameter.name == 'timeout' and (not isinstance(parameter.value, (float, int)) or not math.isfinite(parameter.value) or parameter.value <= 0):
-                return SetParametersResult(successful=False, reason='timeout must be positive')
+            if parameter.name in ('timeout', 'capture_timeout') and (not isinstance(parameter.value, (float, int)) or not math.isfinite(parameter.value) or parameter.value <= 0):
+                return SetParametersResult(successful=False, reason=parameter.name + ' must be positive')
             if parameter.name == 'frame_id' and not parameter.value:
                 return SetParametersResult(successful=False, reason='frame_id cannot be empty')
         try:
@@ -71,6 +83,7 @@ class P3Node(Node):
         self.backoff = min(5., self.backoff * 2)
 
     def capture(self):
+        self.expire_captures()
         if self.camera is None:
             if time.monotonic() < self.retry_at:
                 return
@@ -101,16 +114,54 @@ class P3Node(Node):
         header = Header()
         header.stamp = self.get_clock().now().to_msg()
         header.frame_id = self.value('frame_id')
+        images = {}
         for name, data, encoding in [('raw', frame.raw, '16UC1'),
                                      ('temperature', frame.temperature_c, '32FC1'),
                                      ('ir', frame.ir, 'mono8')]:
-            self.publishers_by_kind[name].publish(image_message(data, encoding, header))
+            images[name] = image_message(data, encoding, header)
+            self.publishers_by_kind[name].publish(images[name])
         self.calibration.header = header
         self.info_publisher.publish(self.calibration)
+        self.fulfil_captures(frame.monotonic_ns, images, copy.deepcopy(self.calibration))
         self.frames += 1
         self.last_frame_at = time.monotonic()
         self.last_error = ''
         self.backoff = .5
+
+    async def capture_request(self, request, response):
+        timeout = request.timeout or self.value('capture_timeout')
+        if not math.isfinite(timeout) or timeout < 0:
+            response.success, response.message = False, 'timeout must be 0 (node default) or positive'
+            return response
+        future = Future()
+        self.pending_captures.append((time.monotonic_ns(), time.monotonic() + timeout, future))
+        success, message, images, info = await future
+        response.success, response.message = success, message
+        if success:
+            response.raw, response.temperature, response.ir = images['raw'], images['temperature'], images['ir']
+            response.camera_info = info
+        return response
+
+    def fulfil_captures(self, received_ns, images, info):
+        # Only a frame received after the request counts: one already queued would be stale.
+        waiting = []
+        for requested_ns, deadline, future in self.pending_captures:
+            if received_ns > requested_ns:
+                future.set_result((True, 'Captured frame received after the request', images, info))
+            else:
+                waiting.append((requested_ns, deadline, future))
+        self.pending_captures = waiting
+
+    def expire_captures(self, reason=None):
+        now = time.monotonic()
+        waiting = []
+        for requested_ns, deadline, future in self.pending_captures:
+            if reason or now >= deadline:
+                why = reason or 'No fresh P3 frame before the timeout' + (': ' + self.last_error if self.last_error else '')
+                future.set_result((False, why, None, None))
+            else:
+                waiting.append((requested_ns, deadline, future))
+        self.pending_captures = waiting
 
     def nuc(self, request, response):
         if not self.camera:
@@ -141,6 +192,7 @@ class P3Node(Node):
         self.diagnostics.publish(message)
 
     def destroy_node(self):
+        self.expire_captures('P3 node is shutting down')
         if self.camera:
             self.camera.close()
         return super().destroy_node()

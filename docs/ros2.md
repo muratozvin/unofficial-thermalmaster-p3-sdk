@@ -56,7 +56,15 @@ ros2 param set /p3 timeout 0.1
 ros2 service call /thermal/trigger_nuc std_srvs/srv/Trigger '{}'
 ```
 
-`gain` (high/low), `timeout` (positive seconds) and `frame_id` can change during use. Restart to change device selection or calibration file. The node reconnects with exponential waits up to five seconds and discards buffered data by opening a new stream. A stream stalled for five seconds is reopened. Startup takes about three seconds, so callbacks can be delayed during reconnect.
+### On-demand capture
+
+`/thermal/capture` (`thermalmaster_p3_msgs/srv/Capture`) returns the next frame received **after** the request, so it is never a stale queued frame. The response carries `raw`, `temperature`, `ir` and `camera_info`, with the same header as the copy published on `/thermal/*`, and the stream keeps running. `timeout` is in seconds; `0` uses the `capture_timeout` parameter (default 2.0 s). On timeout or with the camera disconnected, `success` is false, `message` says why and the images are empty. At 25 fps a capture takes about 80 ms.
+
+```sh
+ros2 service call /thermal/capture thermalmaster_p3_msgs/srv/Capture '{timeout: 0.0}'
+```
+
+`gain` (high/low), `timeout` and `capture_timeout` (positive seconds) and `frame_id` can change during use. Restart to change device selection or calibration file. The node reconnects with exponential waits up to five seconds and discards buffered data by opening a new stream. A stream stalled for five seconds is reopened. Startup takes about three seconds, so callbacks can be delayed during reconnect.
 
 ## Calibration
 

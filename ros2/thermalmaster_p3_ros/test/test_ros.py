@@ -127,3 +127,64 @@ def test_reconnect_reopens_camera_and_resets_stream(monkeypatch):
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+def test_capture_service_returns_fresh_frame_and_times_out(monkeypatch):
+    from thermalmaster_p3 import FrameTimeoutError
+    from thermalmaster_p3_msgs.srv import Capture
+    class FakeCamera:
+        stalled = False
+        def __init__(self, **kwargs):
+            self.parser, self.timeouts = FrameParser(), 0
+        def open(self): pass
+        def start(self): pass
+        def set_gain(self, gain): pass
+        def close(self): pass
+        def read_frame(self, timeout):
+            time.sleep(.04)  # P3-like 25 fps pacing, so the stream cannot starve the service
+            if FakeCamera.stalled:
+                raise FrameTimeoutError('stalled')
+            return Frame(np.full((192, 256), 19082, np.uint16),
+                         np.zeros((192, 256), np.uint8), np.zeros((2, 256), np.uint16),
+                         0, time.monotonic_ns(), time.time_ns(), (0, 0, 0), (0, 0, 0))
+    monkeypatch.setattr(module, 'Camera', FakeCamera)
+    rclpy.init()
+    node = module.P3Node()
+    observer = rclpy.create_node('p3_capture_observer')
+    executor = rclpy.executors.SingleThreadedExecutor()
+    executor.add_node(node)
+    executor.add_node(observer)
+
+    def call(timeout):
+        future = client.call_async(Capture.Request(timeout=timeout))
+        deadline = time.monotonic() + 10
+        while not future.done() and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.05)
+        assert future.done(), 'capture service did not respond'
+        return future.result()
+
+    try:
+        client = observer.create_client(Capture, 'thermal/capture')
+        assert client.wait_for_service(timeout_sec=3)
+        requested = node.get_clock().now()
+        result = call(0.)
+        assert result.success, result.message
+        assert (result.raw.encoding, result.temperature.encoding, result.ir.encoding) == ('16UC1', '32FC1', 'mono8')
+        assert result.raw.header == result.temperature.header == result.ir.header == result.camera_info.header
+        assert rclpy.time.Time.from_msg(result.raw.header.stamp) > requested
+        assert np.allclose(np.frombuffer(result.temperature.data, dtype='<f4'), 19082 / 64 - 273.15, atol=.001)
+
+        assert not call(-1.).success
+
+        FakeCamera.stalled = True
+        started = time.monotonic()
+        result = call(.3)
+        assert not result.success and 'timeout' in result.message
+        assert .25 < time.monotonic() - started < 3
+        assert len(result.raw.data) == 0
+        assert node.pending_captures == []
+    finally:
+        executor.shutdown()
+        observer.destroy_node()
+        node.destroy_node()
+        rclpy.shutdown()
